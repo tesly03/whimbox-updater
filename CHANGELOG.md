@@ -1,5 +1,24 @@
 # 更新记录
 
+## v2.0.0
+
+### 图形界面 + 命令行双模满血独立 EXE（无需预先安装奇想盒或 Python）
+
+- **原生可视化界面（GUI）与命令行（CLI）合一**：单文件 `whimbox-updater-v2.0.0.exe` 内置完整 `tkinter/ttk` 高分屏自适应图形界面，**随处放置、双击即开**（在资源管理器双击启动时自动隐藏多余黑框，从 PowerShell/CMD 启动或加 `--cli` 时保留完整命令行能力）。
+- **四大组件可视化卡片与实时流式进度**：主界面实时展示 **Electron 前端 (`whimbox_app`)**、**内置 Python 运行环境 (`python-embedded`)**、**Python 后端核心与依赖 (`whimbox`)**、**公开路线脚本 (`WhimboxScripts`)** 四大模块的本地安装状态与远端最新版本，支持实时下载网速、`pip` 流式日志、一键启动奇想盒、一键回滚后端备份。
+- **内置可视化路线订阅弹窗与计划任务向导**：无需再手改记事本 JSON，支持直接在界面内搜索、筛选并勾选要订阅的公开路线（显示奇想盒界面名 `info.name`、类型与文件名），并支持单 EXE 直接注册/移除 Windows 每日自动更新计划任务。
+- **无黑框静默 UAC 提权桥接**：标准用户双击 GUI 安装或更新受保护目录时，提权工作进程在后台静默运行并将结构化进度与日志实时流式回传至当前 GUI 窗口。
+
+### 全盘自动识别 + 从零一键完整安装（Zero-to-Ready Bootstrap）
+
+- **全机自动查找奇想盒安装位置**：不再要求必须把更新器放进奇想盒目录！按“运行目录向上回溯 → 上次记录目录 (`settings.json`) → Windows 注册表 (`HKLM/HKCU` 64/32 位 `Uninstall` 与 `com.nikkigallery.whimbox_app`) → 全盘 `C:`–`Z:` 常见目录扫描 → 默认路径 `C:\Program Files\whimbox_app`”自动定位。
+- **真正的从零完整部署能力**：即使电脑上**从未安装过奇想盒**，点击“一键完整安装奇想盒”（或运行 `--cli`）也会严格按依赖顺序自动完成：
+  1. 下载并静默安装官方 **Electron 前端 (`whimbox_app-setup.exe`)**；
+  2. 自动从前端包内提取 **`resources\assets\Python312.zip`** 初始化 `python-embedded`（若选择 `--no-frontend` 跳过前端，则自动从国内镜像下载官方 `python-3.12.8-embed-amd64.zip` 校验 SHA256、开启 `import site` 并通过 `get-pip.py` 初始化 `pip/setuptools/wheel`）；
+  3. 自动通过国内高速 PyPI 镜像安装 **奇想盒后端 (`whimbox` wheel) 及全部运行依赖** 并完成 `pip check` 与 `whimbox.main` 导入自检；
+  4. 自动同步 **`WhimboxScripts` 公开路线脚本**。
+- **默认满血全量更新（告别“残血只更后端”）**：GUI 与默认命令行（`update_now.bat` / `--cli`）默认同时检查并更新缺失或过期的前端、内置 Python、后端与路线脚本（保留 `--no-frontend` / `update_backend_only.bat` 供仅更后端场景使用）；存量环境升级遇到新版 wheel 新增或升级第三方依赖时**默认自动启用国内 PyPI 镜像补齐依赖**（保留 `--no-sync-deps` 供严格离线场景使用）。
+
 ## v1.3.0
 
 ### 网络高可用与免配额回退

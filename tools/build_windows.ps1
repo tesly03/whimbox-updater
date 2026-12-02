@@ -19,7 +19,8 @@ $requiredFiles = @(
     (Join-Path $repo '.github/workflows/windows-release.yml')
 )
 $entryNames = @(
-    'run_updater.bat', 'update_now.bat', 'update_all.bat', 'update_frontend.bat', 'check_only.bat', 'rollback.bat',
+    'run_updater.bat', 'update_now.bat', 'update_all.bat', 'update_backend_only.bat',
+    'update_frontend.bat', 'check_only.bat', 'rollback.bat',
     'subscriptions.bat', 'install_task.bat', 'install_task.ps1'
 )
 
@@ -103,7 +104,7 @@ VSVersionInfo(
         '040904B0',
         [
           StringStruct('CompanyName', 'whimbox-updater'),
-          StringStruct('FileDescription', 'Whimbox Updater'),
+          StringStruct('FileDescription', 'Whimbox All-in-One Installer & Updater'),
           StringStruct('FileVersion', '$Version.0'),
           StringStruct('InternalName', 'whimbox-updater'),
           StringStruct('OriginalFilename', 'whimbox-updater.exe'),
@@ -120,8 +121,7 @@ VSVersionInfo(
 
 & python -m PyInstaller --clean --noconfirm --onefile --console --name 'whimbox-updater' `
     --version-file $versionInfoPath `
-    --exclude-module tkinter --exclude-module _tkinter --exclude-module unittest `
-    --exclude-module sqlite3 --exclude-module pydoc --exclude-module doctest `
+    --exclude-module unittest --exclude-module sqlite3 --exclude-module pydoc --exclude-module doctest `
     --distpath $dist --workpath (Join-Path $work 'work') --specpath $work $source
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 

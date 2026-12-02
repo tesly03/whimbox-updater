@@ -9,17 +9,22 @@ param(
     [string]$UserLocalAppData = '',
     [switch]$BackgroundS4U,
     [switch]$StopRunning,
+    [switch]$NoFrontend,
     [switch]$PauseOnExit
 )
 $ErrorActionPreference = 'Stop'
 $exitCode = 0
 
 try {
+    $standaloneExe = Join-Path $PSScriptRoot 'whimbox-updater.exe'
+    $hasStandaloneExe = Test-Path -LiteralPath $standaloneExe -PathType Leaf
+
     if (-not $AppDir) {
         $directory = $PSScriptRoot
         for ($index = 0; $index -lt 12; $index++) {
-            if ((Test-Path (Join-Path $directory 'python-embedded\python.exe')) -and
-                (Test-Path (Join-Path $directory 'resources\app.asar'))) {
+            if ((Test-Path (Join-Path $directory 'python-embedded\python.exe')) -or
+                (Test-Path (Join-Path $directory 'resources\app.asar')) -or
+                (Test-Path (Join-Path $directory 'whimbox_app.exe'))) {
                 $AppDir = $directory
                 break
             }
@@ -28,17 +33,37 @@ try {
             $directory = $parent
         }
     }
-    if (-not $AppDir) { throw 'Whimbox was not found. Extract the updater inside its installation directory, or pass -AppDir.' }
-    $AppDir = (Resolve-Path -LiteralPath $AppDir).Path
-    $embedded = Join-Path $AppDir 'python-embedded\python.exe'
-    if (-not (Test-Path -LiteralPath $embedded)) { throw "Embedded Python was not found: $embedded" }
 
-    $executable = Join-Path $PSScriptRoot 'whimbox-updater.exe'
+    if (-not $AppDir -and $hasStandaloneExe) {
+        $previousLocalAppData = $env:LOCALAPPDATA
+        try {
+            if ($UserLocalAppData) { $env:LOCALAPPDATA = $UserLocalAppData }
+            $detectedOut = & $standaloneExe --print-app-dir
+            if ($LASTEXITCODE -eq 0 -and $detectedOut) {
+                $AppDir = ($detectedOut | Select-Object -Last 1).Trim()
+            }
+        } finally {
+            $env:LOCALAPPDATA = $previousLocalAppData
+        }
+    }
+
+    if (-not $AppDir) {
+        throw 'Whimbox directory was not found. Pass -AppDir or use whimbox-updater.exe.'
+    }
+    $AppDir = [System.IO.Path]::GetFullPath($AppDir)
+
+    $executable = $standaloneExe
     $prefix = @()
-    if (-not (Test-Path -LiteralPath $executable)) {
-        $executable = $embedded
+    if (-not $hasStandaloneExe) {
+        $embedded = Join-Path $AppDir 'python-embedded\python.exe'
+        if (-not (Test-Path -LiteralPath $embedded -PathType Leaf)) {
+            throw "Embedded Python was not found: $embedded (use whimbox-updater.exe for full bootstrap)"
+        }
         $source = Join-Path $PSScriptRoot 'whimbox_updater.py'
-        if (-not (Test-Path -LiteralPath $source)) { throw "Updater source was not found: $source" }
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "Updater source was not found: $source"
+        }
+        $executable = $embedded
         $prefix = @($source)
     }
 
@@ -56,9 +81,12 @@ try {
     $DataDir = [System.IO.Path]::GetFullPath($DataDir)
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
-    $arguments = @($prefix) + @('--app-dir', $AppDir, '--data-dir', $DataDir, '--quiet', '--no-elevate')
+    $arguments = @($prefix) + @('--cli', '--app-dir', $AppDir, '--data-dir', $DataDir, '--quiet', '--no-elevate')
     if ($StopRunning) {
         $arguments += '--stop-running'
+    }
+    if ($NoFrontend) {
+        $arguments += '--no-frontend'
     }
     $argumentLine = ($arguments | ForEach-Object {
         $escaped = $_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'

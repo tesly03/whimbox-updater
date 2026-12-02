@@ -76,11 +76,12 @@ class UpdaterTestCase(unittest.TestCase):
         self._globals = {
             name: getattr(updater, name)
             for name in (
-                "APP_DIR", "APP_EXE", "PY_EXE", "SITE_PACKAGES", "ASAR", "SCRIPTS_DIR",
+                "APP_DIR", "APP_DIR_SOURCE", "APP_EXE", "PY_EXE", "SITE_PACKAGES", "ASAR", "SCRIPTS_DIR",
                 "DOWNLOAD_DIR", "DATA_DIR", "BACKUP_DIR", "LEGACY_BACKUP_DIR", "LOG_DIR",
                 "WATCHLIST_FILE", "STATE_FILE", "RELEASE_CACHE", "RELEASE_META", "SCRIPTS_STATE",
-                "LOG_DIR_GLOB", "SCRIPT_DIR", "QUIET", "_LOG_PATH",
-                "_DIRECT_ONLY", "_CUSTOM_PROXIES",
+                "USER_SETTINGS_FILE", "LOG_DIR_GLOB", "SCRIPT_DIR", "QUIET", "_LOG_PATH",
+                "_DIRECT_ONLY", "_CUSTOM_PROXIES", "_PROGRESS_CALLBACK", "_PROGRESS_LOG_PATH",
+                "_SUPPRESS_SUBPROCESS_WINDOW", "_GUI_USED",
             )
             if hasattr(updater, name)
         }
@@ -96,6 +97,10 @@ class UpdaterTestCase(unittest.TestCase):
         updater._LOG_PATH = None
         updater._DIRECT_ONLY = False
         updater._CUSTOM_PROXIES = None
+        updater._PROGRESS_CALLBACK = None
+        updater._PROGRESS_LOG_PATH = None
+        updater._SUPPRESS_SUBPROCESS_WINDOW = False
+        updater._GUI_USED = False
         updater._FAILED_PROXIES.clear()
 
     def tearDown(self):
@@ -1050,7 +1055,21 @@ class UpdaterTestCase(unittest.TestCase):
             os.path.join(updater.DOWNLOAD_DIR, wheel_name), force=False, sync_deps=True
         )
 
-        # 2. Existing install with pre-flight missing dependencies stops BEFORE backup_backend.
+        # 2. Existing install with newly added Requires-Dist auto-enables sync_deps=True by default in v2.0.
+        with mock.patch.object(updater, "backend_version", side_effect=["3.1.4", "3.1.5"]), \
+                mock.patch.object(updater, "frontend_version", return_value="3.1.4"), \
+                mock.patch.object(updater, "fetch_releases", return_value=self.release("3.1.5")), \
+                mock.patch.object(updater, "download_asset", return_value="3.1.5"), \
+                mock.patch.object(updater, "check_wheel_dependencies", return_value=["watchdog==6.0.0 (未安装)"]), \
+                mock.patch.object(updater, "backup_backend", return_value=str(self.root / "bkp2")), \
+                mock.patch.object(updater, "install_whl", return_value=True) as install_auto:
+            rc = self.run_main(["--no-elevate", "--no-scripts"])
+        self.assertEqual(rc, 0)
+        install_auto.assert_called_once_with(
+            os.path.join(updater.DOWNLOAD_DIR, wheel_name), force=False, sync_deps=True
+        )
+
+        # 3. With explicit --no-sync-deps, missing dependencies stop BEFORE backup_backend.
         with mock.patch.object(updater, "backend_version", return_value="3.1.4"), \
                 mock.patch.object(updater, "frontend_version", return_value="3.1.4"), \
                 mock.patch.object(updater, "fetch_releases", return_value=self.release("3.1.5")), \
@@ -1058,7 +1077,7 @@ class UpdaterTestCase(unittest.TestCase):
                 mock.patch.object(updater, "check_wheel_dependencies", return_value=["watchdog==6.0.0 (未安装)"]), \
                 mock.patch.object(updater, "backup_backend") as backup, \
                 mock.patch.object(updater, "install_whl") as install:
-            rc = self.run_main(["--no-elevate", "--no-scripts"])
+            rc = self.run_main(["--no-elevate", "--no-scripts", "--no-sync-deps"])
         self.assertEqual(rc, 1)
         backup.assert_not_called()
         install.assert_not_called()
@@ -1272,6 +1291,234 @@ class UpdaterTestCase(unittest.TestCase):
         self.assertIsNotNone(issues)
         self.assertEqual(len(issues), 1)
         self.assertIn("definitely-not-installed-pkg-xyz==9.9.9", issues[0])
+
+    # ------------------------------------------------------------------
+    # New v2.0.0 full installer, auto-detection, Python bootstrap & GUI tests
+    # ------------------------------------------------------------------
+    def test_machine_wide_auto_detection_settings_registry_and_inspect(self):
+        # 1. Registry hint cleaning handles quoted exe, unquoted DisplayIcon ,0, and directory paths.
+        exe_hint = updater._clean_registry_path_hint(r'"D:\Games\whimbox_app\Uninstall whimbox_app.exe" /allusers')
+        icon_hint = updater._clean_registry_path_hint(r"D:\Games\whimbox_app\whimbox_app.exe,0")
+        self.assertTrue(exe_hint.endswith("whimbox_app"))
+        self.assertTrue(icon_hint.endswith("whimbox_app"))
+
+        # 2. Saved settings.json and registry fallback when updater runs outside APP_DIR.
+        outside_runtime = self.root / "Desktop"
+        outside_runtime.mkdir()
+        custom_install = self.root / "CustomDrive" / "whimbox_app"
+        (custom_install / "resources").mkdir(parents=True)
+        (custom_install / "resources" / "app.asar").write_bytes(_build_asar("3.1.4"))
+        settings_file = self.root / "settings.json"
+
+        with mock.patch.object(updater, "runtime_dir", return_value=str(outside_runtime)), \
+                mock.patch.object(updater, "_detect_app_dir_from_registry", return_value=str(custom_install)):
+            detected, src = updater.detect_app_dir_with_source(str(settings_file))
+        self.assertEqual(Path(detected), custom_install)
+        self.assertIn("注册表", src)
+
+        updater.save_user_settings({"last_app_dir": str(custom_install)}, str(settings_file))
+        with mock.patch.object(updater, "runtime_dir", return_value=str(outside_runtime)), \
+                mock.patch.object(updater, "_detect_app_dir_from_registry", return_value=None):
+            detected2, src2 = updater.detect_app_dir_with_source(str(settings_file))
+        self.assertEqual(Path(detected2), custom_install)
+        self.assertIn("上次记录", src2)
+
+        # 3. inspect_installation reports all 4 components accurately.
+        updater.configure_paths(app_dir=str(custom_install), data_dir=str(self.data / "custom-data"))
+        info = updater.inspect_installation()
+        self.assertTrue(info["frontend_installed"])
+        self.assertEqual(info["frontend_version"], "3.1.4")
+        self.assertFalse(info["python_installed"])
+        self.assertFalse(info["backend_installed"])
+        self.assertEqual(info["scripts_count"], 0)
+        self.assertTrue(info["any_installed"])
+
+    def test_zero_to_ready_full_bootstrap_on_blank_machine(self):
+        # Start with a completely empty target directory (Whimbox NEVER installed!).
+        blank_app = self.root / "BlankMachine" / "whimbox_app"
+        blank_data = self.root / "BlankData"
+        updater.configure_paths(app_dir=str(blank_app), data_dir=str(blank_data))
+        self.assertFalse(blank_app.exists())
+
+        # Build a realistic Python312.zip matching whimbox_app's bundled asset.
+        bundled_zip_bytes_io = io.BytesIO()
+        with zipfile.ZipFile(bundled_zip_bytes_io, "w") as zf:
+            zf.writestr("python.exe", b"real-extracted-python-exe")
+            zf.writestr("python312._pth", "python312.zip\n.\n#import site\n")
+            zf.writestr("Lib/site-packages/pip/__init__.py", "# pip ready\n")
+        bundled_zip_bytes = bundled_zip_bytes_io.getvalue()
+
+        step_order = []
+
+        def fake_install_frontend(exe_path, expected_ver):
+            step_order.append("frontend")
+            # Simulate NSIS installer creating whimbox_app.exe, app.asar, and resources/assets/Python312.zip
+            (blank_app / "resources" / "assets").mkdir(parents=True, exist_ok=True)
+            (blank_app / "whimbox_app.exe").write_bytes(b"electron-exe")
+            (blank_app / "resources" / "app.asar").write_bytes(_build_asar(expected_ver))
+            (blank_app / "resources" / "assets" / "Python312.zip").write_bytes(bundled_zip_bytes)
+            return True
+
+        def fake_install_whl(path, force=False, sync_deps=False):
+            step_order.append("backend")
+            # Embedded Python MUST already have been extracted BEFORE install_whl runs!
+            self.assertTrue(Path(updater.PY_EXE).is_file())
+            self.assertIn("import site", (blank_app / "python-embedded" / "python312._pth").read_text(encoding="utf-8"))
+            self.assertNotIn("#import site", (blank_app / "python-embedded" / "python312._pth").read_text(encoding="utf-8"))
+            self.assertTrue(sync_deps, "Fresh bootstrap MUST enable sync_deps=True")
+            self.make_package("3.1.5", "fresh-backend")
+            return True
+
+        def fake_sync_scripts(force=False, only=None):
+            step_order.append("scripts")
+            Path(updater.SCRIPTS_DIR).mkdir(parents=True, exist_ok=True)
+            (Path(updater.SCRIPTS_DIR) / "家园日常.json").write_bytes(b'{"info": {"name": "daily"}}')
+            return {"added": 1, "updated": 0, "same": 0, "removed": 0, "failed": 0}
+
+        releases = self.release("3.1.5", "3.1.4")
+        with mock.patch.object(updater, "fetch_releases", return_value=releases), \
+                mock.patch.object(updater, "download_asset", side_effect=[None, "3.1.5"]), \
+                mock.patch.object(updater, "install_frontend", side_effect=fake_install_frontend), \
+                mock.patch.object(updater, "install_whl", side_effect=fake_install_whl), \
+                mock.patch.object(updater, "sync_scripts", side_effect=fake_sync_scripts):
+            rc = self.run_main(["--cli", "--no-elevate"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(step_order, ["frontend", "backend", "scripts"])
+        final_info = updater.inspect_installation()
+        self.assertTrue(final_info["frontend_installed"])
+        self.assertEqual(final_info["frontend_version"], "3.1.4")
+        self.assertTrue(final_info["python_installed"])
+        self.assertTrue(final_info["pip_ready"])
+        self.assertTrue(final_info["backend_installed"])
+        self.assertEqual(final_info["backend_version"], "3.1.5")
+        self.assertEqual(final_info["scripts_count"], 1)
+        saved_settings = updater.load_user_settings()
+        self.assertEqual(Path(saved_settings["last_app_dir"]), blank_app)
+
+    def test_standalone_embeddable_python_fallback_and_zip_slip_rejection(self):
+        # 1. Zip-Slip path traversal archive is rejected before writing outside target_dir.
+        evil_zip = self.root / "evil.zip"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../escaped.txt", "pwned")
+        target = self.root / "safe-extract"
+        with self.assertRaises(ValueError):
+            updater._safe_extract_zip(str(evil_zip), str(target))
+        self.assertFalse((self.root / "escaped.txt").exists())
+
+        # 2. Standalone fallback downloads official embeddable zip + enables site + bootstraps pip on Windows.
+        headless_app = self.root / "HeadlessBackendOnly"
+        updater.configure_paths(app_dir=str(headless_app), data_dir=str(self.data / "headless-data"))
+        embed_buf = io.BytesIO()
+        with zipfile.ZipFile(embed_buf, "w") as zf:
+            zf.writestr("python.exe", b"embed-py312")
+            zf.writestr("python312._pth", "python312.zip\n.\n#import site\n")
+        embed_bytes = embed_buf.getvalue()
+        embed_sha = hashlib.sha256(embed_bytes).hexdigest()
+
+        pip_bootstrapped = {"called": False}
+
+        def fake_dl(urls, dest_path, expected_sha256=None, max_bytes=0, label=""):
+            # os.name is patched to "nt" here, so avoid pathlib (WindowsPath cannot be built on POSIX).
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            if dest_path.endswith(".zip"):
+                self.assertEqual(expected_sha256, embed_sha)
+                with open(dest_path, "wb") as fh:
+                    fh.write(embed_bytes)
+            else:
+                with open(dest_path, "w", encoding="utf-8") as fh:
+                    fh.write("# get-pip\n")
+            return dest_path
+
+        def fake_run_cmd(cmd, timeout=360, cwd=None):
+            if any(str(part).endswith("get-pip.py") for part in cmd):
+                pip_bootstrapped["called"] = True
+                os.makedirs(os.path.join(updater.SITE_PACKAGES, "pip"), exist_ok=True)
+            return True, "ok"
+
+        with mock.patch.object(updater.os, "name", "nt"), \
+                mock.patch.object(updater, "EMBED_PYTHON_SHA256", embed_sha), \
+                mock.patch.object(updater, "_download_generic_file", side_effect=fake_dl), \
+                mock.patch.object(updater, "run_cmd", side_effect=fake_run_cmd):
+            self.assertTrue(updater.ensure_embedded_python())
+
+        self.assertTrue(pip_bootstrapped["called"])
+        self.assertTrue(Path(updater.PY_EXE).is_file())
+        pth_text = (headless_app / "python-embedded" / "python312._pth").read_text(encoding="utf-8")
+        self.assertIn("import site", pth_text)
+
+    def test_default_cli_updates_frontend_and_no_frontend_opts_out(self):
+        releases = self.release("3.1.5", "3.1.4")
+        # 1. Default CLI updates outdated frontend + backend together without needing --install-frontend.
+        with mock.patch.object(updater, "backend_version", side_effect=["3.1.0", "3.1.5"]), \
+                mock.patch.object(updater, "frontend_version", side_effect=["3.1.0", "3.1.4"]), \
+                mock.patch.object(updater, "fetch_releases", return_value=releases), \
+                mock.patch.object(updater, "download_asset", side_effect=[None, "3.1.5"]), \
+                mock.patch.object(updater, "install_frontend", return_value=True) as fe_inst, \
+                mock.patch.object(updater, "backup_backend", return_value=str(self.root / "bkp")), \
+                mock.patch.object(updater, "install_whl", return_value=True) as be_inst:
+            rc = self.run_main(["--cli", "--no-elevate", "--no-scripts"])
+        self.assertEqual(rc, 0)
+        fe_inst.assert_called_once()
+        be_inst.assert_called_once()
+
+        # 2. --no-frontend skips frontend even when outdated.
+        with mock.patch.object(updater, "backend_version", return_value="3.1.5"), \
+                mock.patch.object(updater, "frontend_version", return_value="3.1.0"), \
+                mock.patch.object(updater, "fetch_releases", return_value=releases), \
+                mock.patch.object(updater, "install_frontend") as fe_inst2:
+            rc2 = self.run_main(["--cli", "--no-elevate", "--no-frontend", "--no-scripts"])
+        self.assertEqual(rc2, 0)
+        fe_inst2.assert_not_called()
+
+    def test_streaming_run_cmd_and_progress_log_jsonl_events(self):
+        with mock.patch.object(updater, "env_for_pip", return_value=os.environ.copy()):
+            ok, out = updater.run_cmd([sys.executable, "-c", "print('Collecting demo-pkg'); print('done-ok')"], timeout=15)
+        self.assertTrue(ok)
+        self.assertIn("Collecting demo-pkg", out)
+        self.assertIn("done-ok", out)
+
+        with mock.patch.object(updater, "env_for_pip", return_value=os.environ.copy()):
+            ok_to, out_to = updater.run_cmd([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.2)
+        self.assertFalse(ok_to)
+        self.assertIn("超时", out_to)
+
+        progress_jsonl = self.data / "worker-events.jsonl"
+        with mock.patch.object(updater, "backend_version", return_value="3.1.5"), \
+                mock.patch.object(updater, "frontend_version", return_value="3.1.4"), \
+                mock.patch.object(updater, "fetch_releases", return_value=self.release("3.1.5", "3.1.4")):
+            rc = self.run_main(["--check", "--progress-log", str(progress_jsonl)])
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in progress_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(ev.get("type") == "log" for ev in events))
+        self.assertTrue(any(ev.get("type") == "progress" and ev.get("status") == "success" for ev in events))
+
+    def test_gui_dispatch_rules_and_tkinter_smoke_test(self):
+        # Zero arguments (e.g. double-clicking whimbox-updater.exe) opens GUI; CLI flags stay in CLI.
+        self.assertTrue(updater._should_open_gui(updater._parser().parse_args([])))
+        self.assertTrue(updater._should_open_gui(updater._parser().parse_args(["--app-dir", str(self.app)])))
+        self.assertTrue(updater._should_open_gui(updater._parser().parse_args(["--gui"])))
+        self.assertFalse(updater._should_open_gui(updater._parser().parse_args(["--cli"])))
+        self.assertFalse(updater._should_open_gui(updater._parser().parse_args(["--check"])))
+        self.assertFalse(updater._should_open_gui(updater._parser().parse_args(["--quiet"])))
+
+        # Verify Tkinter GUI widget tree instantiation (direct when display exists, or via xvfb-run on headless Linux).
+        if os.name == "nt" or os.environ.get("DISPLAY"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(updater.smoke_test_gui(updater._parser().parse_args(["--smoke-test-gui"])), 0)
+            self.assertIn("GUI smoke test OK", buf.getvalue())
+        else:
+            import shutil as _shutil
+            import subprocess as _sp
+            xvfb = _shutil.which("xvfb-run")
+            if xvfb:
+                proc = _sp.run(
+                    [xvfb, "-a", sys.executable, str(REPO_ROOT / "whimbox_updater.py"), "--smoke-test-gui"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("GUI smoke test OK", proc.stdout)
 
 
 if __name__ == "__main__":
