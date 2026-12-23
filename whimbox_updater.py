@@ -357,11 +357,28 @@ def _detect_app_dir():
     return detected
 
 
+def _resolve_settings_file_for_data_dir(data_dir, updater_root):
+    if not data_dir:
+        return _default_settings_file()
+    abs_data = os.path.abspath(data_dir)
+    local_settings = os.path.join(abs_data, "settings.json")
+    if os.path.isfile(local_settings):
+        return local_settings
+    parent_dir = os.path.dirname(abs_data)
+    parent_settings = os.path.join(parent_dir, "settings.json")
+    if os.path.normcase(parent_dir) == os.path.normcase(updater_root):
+        return parent_settings
+    if re.fullmatch(r"[0-9a-f]{12}", os.path.basename(abs_data), re.I) and os.path.isfile(parent_settings):
+        return parent_settings
+    return local_settings
+
+
 def configure_paths(app_dir=None, data_dir=None):
     global APP_DIR, APP_DIR_SOURCE, APP_EXE, PY_EXE, SITE_PACKAGES, ASAR, SCRIPTS_DIR, DOWNLOAD_DIR
     global LOG_DIR_GLOB, SCRIPT_DIR, DATA_DIR, BACKUP_DIR, LEGACY_BACKUP_DIR, USER_SETTINGS_FILE
     global LOG_DIR, WATCHLIST_FILE, STATE_FILE, RELEASE_CACHE, RELEASE_META, SCRIPTS_STATE, _LOG_PATH
-    settings_hint = os.path.join(os.path.abspath(data_dir), "settings.json") if data_dir else _default_settings_file()
+    updater_root = _default_user_updater_root()
+    settings_hint = _resolve_settings_file_for_data_dir(data_dir, updater_root)
     if app_dir:
         APP_DIR = os.path.abspath(app_dir)
         APP_DIR_SOURCE = "手动指定路径"
@@ -377,9 +394,8 @@ def configure_paths(app_dir=None, data_dir=None):
     SCRIPTS_DIR = os.path.join(APP_DIR, "scripts")
     LOG_DIR_GLOB = os.path.join(APP_DIR, "logs", "app-*.log")
     install_id = hashlib.sha256(os.path.normcase(APP_DIR).encode("utf-8")).hexdigest()[:12]
-    updater_root = _default_user_updater_root()
     DATA_DIR = os.path.abspath(data_dir or os.path.join(updater_root, install_id))
-    USER_SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json") if data_dir else _default_settings_file()
+    USER_SETTINGS_FILE = _resolve_settings_file_for_data_dir(data_dir, updater_root)
     BACKUP_DIR = os.path.join(DATA_DIR, "backups")
     LEGACY_BACKUP_DIR = os.path.join(SCRIPT_DIR, "_data", "backups")
     LOG_DIR = os.path.join(DATA_DIR, "logs")
@@ -1467,18 +1483,20 @@ def build_download_channels(raw_url, include_failed_fallback=True):
 
 
 def get_proxies():
-    """Return metadata-compatible HTTPS prefix proxies (never includes V7 signed endpoints)."""
+    """Return metadata-compatible HTTPS prefix proxies (never includes V7 signed or template endpoints)."""
     if effective_source_mode() == SOURCE_MODE_DIRECT:
         return [""]
     if _CUSTOM_PROXIES is not None:
-        return list(_CUSTOM_PROXIES)
+        filtered = [p for p in _CUSTOM_PROXIES if not _is_url_template(p)]
+        return filtered or [""]
     env_value = os.environ.get("WHIMBOX_PROXIES")
     if env_value is not None:
         stripped = env_value.strip()
         if stripped.lower() in ("direct", "none"):
             return [""]
         if stripped:
-            return _normalize_prefix_list(stripped, include_direct=True)
+            filtered = [p for p in _normalize_prefix_list(stripped, include_direct=True) if not _is_url_template(p)]
+            return filtered or [""]
     if _CUSTOM_TYPE == CUSTOM_TYPE_PREFIX and _CUSTOM_ENDPOINT:
         try:
             custom_list = [
@@ -3713,9 +3731,12 @@ def install_whl(path, force=False, sync_deps=False):
                 command += ["-i", mirror]
             if force:
                 command.append("--force-reinstall")
-            ok, _ = run_cmd(command + [path], timeout=1200)
+            ok, pip_out = run_cmd(command + [path], timeout=1200)
             if ok:
                 installed_ok = True
+                break
+            if "Windows Long Path support" in (pip_out or "") or "No space left on device" in (pip_out or ""):
+                log("检测到本机文件系统限制（安装目录路径过长超过 Windows 260 字符限制，或磁盘空间不足），已停止换源重试；建议将奇想盒安装到较短英文路径（如 D:\\Games\\whimbox_app）。", "ERROR")
                 break
             log("pip 源安装失败（%s），尝试下一个源…" % (mirror or "PyPI 默认源"), "WARN")
         if not installed_ok:
@@ -4578,7 +4599,7 @@ def _parser():
     parser.add_argument(
         "--custom-endpoint",
         metavar="URL",
-        help="自定义加速源地址（prefix 填 HTTPS 前缀或含 {url}/{url_encoded}/{path} 模板；edgeone_v7 填自定义 HTTPS 域名）",
+        help="自定义加速源地址（prefix 填 HTTPS 前缀或含 {url}/{url_encoded}/{host}/{path} 模板；edgeone_v7 填自定义 HTTPS 域名）",
     )
     parser.add_argument(
         "--net-proxy",

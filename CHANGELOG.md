@@ -4,7 +4,7 @@
 
 ### 四种下载通道模式 + 独立网络代理层 + 并发分段 Range 下载
 
-- **四种下载通道模式（GUI + CLI + 环境变量）**：新增 `智能选择（推荐）`（`auto`）、`官方直连`（`direct`）、`公共加速源`（`public`）、`自定义加速源`（`custom`），选择自定义加速源时直接在主界面展开单行输入框（无需多余弹窗或密钥），支持通用 HTTPS 前缀（如 `https://mirror.example/`）及 URL 模板（如 `https://cf.example/?url={url}`、`{url_encoded}`、`{path}`，不限于 Cloudflare / EdgeOne / Vercel / Nginx 等任何平台）。
+- **四种下载通道模式（GUI + CLI + 环境变量）**：新增 `智能选择（推荐）`（`auto`）、`官方直连`（`direct`）、`公共加速源`（`public`）、`自定义加速源`（`custom`），选择自定义加速源时直接在主界面展开单行输入框（无需多余弹窗或密钥），支持通用 HTTPS 前缀（如 `https://mirror.example/`）及 URL 模板（如 `https://cf.example/?url={url}`、`{url_encoded}`、`{host}`、`{path}`，不限于 Cloudflare / EdgeOne / Vercel / Nginx 等任何平台）。
 - **独立网络代理层（系统代理 / 手动 HTTP·HTTPS·SOCKS5 / 直连网卡）**：新增 `跟随系统代理`（自动检测 Windows 系统代理并在界面展示）、`手动指定代理`（主界面内联填写 `127.0.0.1:10809`、`http://`、`https://` 或零依赖纯标准库 `socks5://` / `socks5h://`，含认证凭据时自动存入 Windows 凭据管理器，绝不写进明文配置或日志）、`不使用代理（直连本机网卡）` 三种模式及 `--net-proxy` / `WHIMBOX_NET_PROXY` 支持。在系统代理模式下，国内公共镜像自动绕过海外系统代理直连网卡，避免绕路与共享 IP 限流 429；禁用代理时同步清理 `pip` 代理环境变量。
 - **元数据信任与文件传输解耦**：版本发现与 SHA256 摘要仍坚持官方 GitHub API / 免配额网页优先及独立代理交叉校验；大文件下载在 `auto` / `public` 模式下通过真实 1 字节 `GET Range` 探测连通性、延迟与 HTTP 206 能力，自动择优并支持失败与慢速尾段自动回退（`官方直连` 模式绝不访问第三方）。
 - **大文件并发分段 Range 下载与断点恢复**：默认对 2 MiB 以上安装包启用 **4 段并发**（支持 `自动（4 段）` / `单连接（1 段）` / `2 段` / `4 段` / `8 段`），8 MiB 以上按 4 MiB 动态切片防慢尾，严格校验 `206` 状态码、`Content-Range`、长度与 `Identity` 编码；遇服务器忽略 Range 返回 `200` 自动清理脏分片并回退单连接；支持 `.mpart` + `.mpart.json` 断点/换源续传与全文件 SHA256 校验后原子落盘。

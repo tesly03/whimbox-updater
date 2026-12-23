@@ -2486,6 +2486,38 @@ class UpdaterTestCase(unittest.TestCase):
             if os.name == "nt":
                 updater.delete_v7_secret(test_target)
 
+    def test_scheduled_task_and_uac_per_app_data_dir_inherits_root_settings(self):
+        # Simulate %LOCALAPPDATA%\WhimboxUpdater\settings.json with <root>\<12-hex-id> passed as --data-dir.
+        fake_root = self.root / "FakeUpdaterRoot"
+        fake_root.mkdir(parents=True, exist_ok=True)
+        root_settings = fake_root / "settings.json"
+        updater.atomic_write_json(str(root_settings), {
+            "last_app_dir": str(self.app),
+            "download_mode": "custom",
+            "download_concurrency": 8,
+            "custom_type": "prefix",
+            "custom_endpoint": "https://cf.example.com/proxy?url={url}",
+            "net_proxy_mode": "none",
+            "net_proxy_url": "",
+        })
+        per_app_data = fake_root / "08a4c7b70b77"
+        per_app_data.mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(updater, "_default_user_updater_root", return_value=str(fake_root)):
+            updater.configure_paths(app_dir=str(self.app), data_dir=str(per_app_data))
+            self.assertEqual(Path(updater.USER_SETTINGS_FILE), root_settings)
+            cfg = updater.load_download_config()
+            self.assertEqual(cfg["download_mode"], "custom")
+            self.assertEqual(cfg["download_concurrency"], 8)
+            self.assertEqual(cfg["net_proxy_mode"], "none")
+            self.assertEqual(cfg["custom_endpoint"], "https://cf.example.com/proxy?url={url}")
+
+        # Verify template exclusion in get_proxies() for --proxy / WHIMBOX_PROXIES too.
+        with mock.patch.dict(os.environ, {"WHIMBOX_PROXIES": "https://cf.example.com/?url={url}"}):
+            self.assertEqual(updater.get_proxies(), [""])
+        updater._CUSTOM_PROXIES = ["https://cf.example.com/?url={url}"]
+        self.assertEqual(updater.get_proxies(), [""])
+
 
 if __name__ == "__main__":
     unittest.main()
