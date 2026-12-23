@@ -2473,9 +2473,13 @@ class UpdaterTestCase(unittest.TestCase):
             self.assertIn("--net-proxy socks5://127.0.0.1:10808", joined)
             self.assertNotIn("topsecret", joined)
 
-            # Main window fits all controls without vertical clipping.
+            # Main window fits requested height (or safely clamps to 90% of screen on small 768p displays like CI VMs).
             app.root.update_idletasks()
-            self.assertGreaterEqual(app.root.winfo_height(), app.root.winfo_reqheight() - 4)
+            max_fit_h = max(320, int(app.root.winfo_screenheight() * 0.90))
+            self.assertGreaterEqual(app.root.winfo_height(), min(app.root.winfo_reqheight(), max_fit_h) - 4)
+            # Action button bar must stay inside the visible window height (never clipped off-screen).
+            btn_bottom = (app.btn_primary.winfo_rooty() - app.root.winfo_rooty()) + app.btn_primary.winfo_height()
+            self.assertLessEqual(btn_bottom, app.root.winfo_height())
         finally:
             app._closing = True
             app.root.destroy()
