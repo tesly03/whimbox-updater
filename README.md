@@ -36,7 +36,7 @@
 
 - **全机智能定位**：按“运行目录向上查找 → `%LOCALAPPDATA%\WhimboxUpdater\settings.json` 历史路径 → Windows 注册表（64/32 位 `Uninstall` 与 `com.nikkigallery.whimbox_app`）→ 全盘常见目录扫描 → 默认路径”自动定位，无需强制将更新器塞进安装目录。
 - **智能进程守卫**：修改前后端前自动检测目标目录下的 `whimbox_app.exe` 与内置 `python.exe`。若前端正在运行，GUI 会弹窗询问是否自动关闭后继续（CLI 可传 `--stop-running`）；若前端已退出仅残留后台 `python.exe` 孤儿进程，默认自动安全清理。
-- **免限流可信校验链**：优先直连 GitHub REST API（支持 `ETag` 304 缓存与可选 `GITHUB_TOKEN`）；触发 403 限流时自动切换至零配额的 `releases.atom` + `expanded_assets` 与 Git Smart-HTTP `info/refs`；直连受阻时自动回退至多代理通道并跨独立运营方交叉比对 SHA256 摘要，支持 HTTP 206 `Range` 断点续传与实时网速展示。
+- **免限流可信校验链、网络代理与并发分段加速**：优先直连 GitHub REST API（支持 `ETag` 304 缓存与可选 `GITHUB_TOKEN`）；触发 403 限流时自动切换至零配额的 `releases.atom` + `expanded_assets` 与 Git Smart-HTTP `info/refs`；直连受阻时自动回退至多代理通道并跨独立运营方交叉比对 SHA256 摘要。文件传输与版本信任解耦，内置 **下载通道（智能选择 / 官方直连 / 公共加速源 / 自定义加速源，支持前缀与 `{url}` 模板）** × **网络代理（跟随系统代理 / 手动 HTTP·HTTPS·SOCKS5 / 不使用代理直连网卡）** 双层网络配置，系统代理模式下国内公共镜像自动直连避免 429 绕路；支持 1 字节 `GET Range` 连通探测、大文件 **1 / 2 / 4 / 8 段并发 Range 下载**、慢速通道自动切源续传与全文件 SHA256 校验后原子落盘。
 - **自动补齐依赖 + 事务回滚**：全新安装或新版后端新增/升级 `Requires-Dist` 依赖时，自动启用国内 PyPI 镜像（中科大/清华/腾讯/阿里云）同步依赖；常规小版本无新增依赖时默认走离线极速 `--no-deps` 安装（几秒完成），并在安装前自动创建带 SHA256 快照的事务备份，健康检查未通过时自动回滚至更新前版本。
 - **增量路线同步**：无新提交且本地文件齐全时零下载秒过；少量文件名订阅直接按需单文件拉取；同时兼容仓库文件名与奇想盒界面显示名称（`info.name`），保护本地自定义与修改过的路线文件。
 
@@ -61,8 +61,16 @@
 .\whimbox-updater.exe --no-sync-deps            # 严格离线安装 wheel，禁止联网补齐新依赖
 .\whimbox-updater.exe --watch "家园日常,祈愿树林 星荧草"
 .\whimbox-updater.exe --watch ""                # 清空订阅限制，恢复全量同步
-.\whimbox-updater.exe --direct                  # 仅直连 GitHub，不使用代理通道
+.\whimbox-updater.exe --direct                  # 仅直连 GitHub，不使用任何第三方通道
+.\whimbox-updater.exe --source-mode auto --concurrency 4  # 指定通道模式 (auto/direct/public/custom) 与并发段数 (auto/1/2/4/8)
+.\whimbox-updater.exe --net-proxy system        # 跟随系统代理（默认，国内公共镜像自动直连）
+.\whimbox-updater.exe --net-proxy 127.0.0.1:10809  # 手动指定 HTTP/HTTPS 或 socks5://127.0.0.1:10808 代理
+.\whimbox-updater.exe --net-proxy none          # 不使用代理，全部直连本机网卡
 .\whimbox-updater.exe --proxy "https://your-mirror.example/"
+.\whimbox-updater.exe --source-mode custom --custom-endpoint "https://cf.example.com/proxy?url={url}" --cli
+.\whimbox-updater.exe --source-mode custom --custom-type edgeone_v7 --custom-endpoint "https://gh.example.com" --cli
+.\whimbox-updater.exe --test-channels           # 1 字节 Range 探测当前可用通道与延迟
+.\whimbox-updater.exe --verify-download         # 下载固定公开样本至临时目录并校验 SHA256（不改动安装目录）
 .\whimbox-updater.exe --app-dir "D:\Games\whimbox_app" --data-dir "D:\UpdaterData" --cli
 .\whimbox-updater.exe --print-app-dir           # 输出自动识别到的奇想盒目录
 .\whimbox-updater.exe --print-data-dir          # 输出当前数据与备份目录
@@ -73,6 +81,10 @@
 可选环境变量：
 - `GITHUB_TOKEN` / `GH_TOKEN`：仅用于直连 `api.github.com` 提升限额，绝不发送给网页端或第三方代理。
 - `WHIMBOX_PROXIES`：逗号分隔的自定义 HTTPS 代理前缀列表，或设为 `direct` 表示仅直连。
+- `WHIMBOX_SOURCE_MODE`：下载通道模式（`auto` / `direct` / `public` / `custom`）。
+- `WHIMBOX_CONCURRENCY`：大文件并发分段数（`auto` / `1` / `2` / `4` / `8`）。
+- `WHIMBOX_NET_PROXY`：网络代理配置（`system` / `none` / `127.0.0.1:10809` / `socks5://127.0.0.1:10808`）。
+- `WHIMBOX_V7_ENDPOINT` / `WHIMBOX_V7_KEY`：可选自建 EdgeOne V7 自定义 HTTPS 域名与密钥（GUI 环境下推荐直接保存到 Windows 凭据管理器，绝不写入配置文件或日志；普通用户无需配置）。
 
 ## 配置、日志与备份目录
 
@@ -98,7 +110,7 @@
 校验下载文件：
 
 ```powershell
-Get-FileHash .\whimbox-updater-v2.0.0.exe -Algorithm SHA256
+Get-FileHash .\whimbox-updater-v2.1.0.exe -Algorithm SHA256
 ```
 
 ## 项目说明与许可

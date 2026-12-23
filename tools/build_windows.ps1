@@ -7,7 +7,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+
+function Get-RelPath([string]$BaseDir, [string]$FullPath) {
+    $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $targetFull = [System.IO.Path]::GetFullPath($FullPath)
+    if ($targetFull.StartsWith($baseFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $targetFull.Substring($baseFull.Length)
+    }
+    $baseUri = New-Object System.Uri($baseFull)
+    $targetUri = New-Object System.Uri($targetFull)
+    return [System.Uri]::UnescapeDataString($baseUri.MakeRelativeUri($targetUri).ToString())
+}
 $out = [System.IO.Path]::GetFullPath((Join-Path $repo $OutputDirectory))
 $source = Join-Path $repo 'whimbox_updater.py'
 $requiredFiles = @(
@@ -65,7 +77,7 @@ function New-ReleaseArchive([string]$Directory, [string]$Destination) {
     $archive = [System.IO.Compression.ZipFile]::OpenRead($Destination)
     try {
         $expected = @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Force | ForEach-Object {
-            [System.IO.Path]::GetRelativePath($Directory, $_.FullName).Replace('\', '/')
+            (Get-RelPath $Directory $_.FullName).Replace('\', '/')
         })
         $actual = @($archive.Entries | Where-Object { -not $_.FullName.EndsWith('/') } | ForEach-Object {
             $_.FullName.Replace('\', '/')
@@ -145,7 +157,7 @@ $sourceStage = Join-Path $work 'source'
 if (Test-Path -LiteralPath $sourceStage) { Remove-Item -LiteralPath $sourceStage -Recurse -Force }
 New-Item -ItemType Directory -Path $sourceStage | Out-Null
 function Copy-ReleaseFile([string]$FullName) {
-    $relative = [System.IO.Path]::GetRelativePath($repo, $FullName)
+    $relative = Get-RelPath $repo $FullName
     $destination = Join-Path $sourceStage $relative
     New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
     Copy-Item -LiteralPath $FullName -Destination $destination

@@ -3,17 +3,24 @@ from __future__ import annotations
 import contextlib
 from datetime import datetime, timedelta
 import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.parse
+import uuid
 import zipfile
 
 
@@ -80,7 +87,10 @@ class UpdaterTestCase(unittest.TestCase):
                 "DOWNLOAD_DIR", "DATA_DIR", "BACKUP_DIR", "LEGACY_BACKUP_DIR", "LOG_DIR",
                 "WATCHLIST_FILE", "STATE_FILE", "RELEASE_CACHE", "RELEASE_META", "SCRIPTS_STATE",
                 "USER_SETTINGS_FILE", "LOG_DIR_GLOB", "SCRIPT_DIR", "QUIET", "_LOG_PATH",
-                "_DIRECT_ONLY", "_CUSTOM_PROXIES", "_PROGRESS_CALLBACK", "_PROGRESS_LOG_PATH",
+                "_DIRECT_ONLY", "_CUSTOM_PROXIES", "_SOURCE_MODE", "_DOWNLOAD_CONCURRENCY",
+                "_FALLBACK_ON_FAILURE", "_CUSTOM_TYPE", "_CUSTOM_ENDPOINT", "_V7_SECRET_MEM",
+                "_NET_PROXY_MODE", "_NET_PROXY_URL", "_NET_PROXY_AUTH_MEM", "NET_PROXY_CREDENTIAL_TARGET",
+                "MULTIPART_MIN_BYTES", "_PROGRESS_CALLBACK", "_PROGRESS_LOG_PATH",
                 "_SUPPRESS_SUBPROCESS_WINDOW", "_GUI_USED",
             )
             if hasattr(updater, name)
@@ -95,16 +105,15 @@ class UpdaterTestCase(unittest.TestCase):
         Path(updater.LOG_DIR).mkdir(parents=True, exist_ok=True)
         updater.QUIET = True
         updater._LOG_PATH = None
-        updater._DIRECT_ONLY = False
-        updater._CUSTOM_PROXIES = None
+        updater.reset_download_runtime_state()
         updater._PROGRESS_CALLBACK = None
         updater._PROGRESS_LOG_PATH = None
         updater._SUPPRESS_SUBPROCESS_WINDOW = False
         updater._GUI_USED = False
-        updater._FAILED_PROXIES.clear()
 
     def tearDown(self):
         updater._FAILED_PROXIES.clear()
+        updater._FAILED_CHANNELS.clear()
         for name, value in self._globals.items():
             setattr(updater, name, value)
         self.temp.cleanup()
@@ -1519,6 +1528,959 @@ class UpdaterTestCase(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("GUI smoke test OK", proc.stdout)
+
+    # ------------------------------------------------------------------
+    # New v2.1.0 download source modes, concurrency, Range & V7 tests
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_large_wheel(path: Path, version: str = "3.3.6", payload_size: int = 262144) -> bytes:
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("whimbox/__init__.py", "")
+            zf.writestr("whimbox/main.py", "def main(): pass\n")
+            zf.writestr(f"whimbox-{version}.dist-info/METADATA", f"Name: whimbox\nVersion: {version}\n")
+            zf.writestr("whimbox/payload.bin", bytes((i * 31) % 256 for i in range(payload_size)))
+        return path.read_bytes()
+
+    @contextlib.contextmanager
+    def _start_range_server(self, payload: bytes, mode: str = "normal", fail_once_429: bool = False,
+                            corrupt_range_hdr: bool = False, delay_sec: float = 0.0):
+        state = {
+            "requests": [],
+            "429_fired": False,
+            "mid_200_fired": False,
+        }
+        lock = threading.Lock()
+        etag = '"test-etag-%d"' % len(payload)
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if delay_sec > 0:
+                    time.sleep(delay_sec)
+                rng = self.headers.get("Range")
+                with lock:
+                    state["requests"].append({"path": self.path, "range": rng, "if_range": self.headers.get("If-Range")})
+                    should_429 = fail_once_429 and rng and rng != "bytes=0-0" and not state["429_fired"]
+                    if should_429:
+                        state["429_fired"] = True
+                if mode == "dead":
+                    self.send_response(502)
+                    self.end_headers()
+                    return
+                if should_429:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                    return
+                if mode == "always_416" and rng and rng != "bytes=0-0":
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{len(payload)}")
+                    self.end_headers()
+                    return
+                if mode == "ignore_range" or (mode == "mid_200" and rng and rng != "bytes=0-0"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+                if rng:
+                    m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng)
+                    if not m:
+                        self.send_response(416)
+                        self.end_headers()
+                        return
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else len(payload) - 1
+                    if start >= len(payload) or end < start:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{len(payload)}")
+                        self.end_headers()
+                        return
+                    end = min(end, len(payload) - 1)
+                    body = payload[start:end + 1]
+                    if mode == "corrupt_body" and rng != "bytes=0-0":
+                        body = bytes([body[0] ^ 0xFF]) + body[1:]
+                    self.send_response(206)
+                    if corrupt_range_hdr and rng != "bytes=0-0":
+                        self.send_header("Content-Range", f"bytes {start + 1}-{end}/{len(payload)}")
+                    else:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", etag)
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{port}", state
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3.0)
+
+    def test_source_modes_cli_env_settings_and_direct_isolation(self):
+        sample = updater.VERIFY_SAMPLE_WHL_URL
+
+        # 1. Direct mode NEVER includes any public or custom proxy in download or metadata channels.
+        updater.apply_download_config({
+            "download_mode": "direct",
+            "download_concurrency": 4,
+            "fallback_on_failure": True,
+            "custom_type": "prefix",
+            "custom_endpoint": "https://mirror.example/",
+        })
+        self.assertEqual(updater.get_proxies(), [""])
+        chs = updater.build_download_channels(sample)
+        self.assertEqual([c.kind for c in chs], ["direct"])
+
+        # 2. Public mode respects fallback_on_failure flag.
+        updater.apply_download_config({"download_mode": "public", "fallback_on_failure": False})
+        chs_pub_strict = updater.build_download_channels(sample)
+        self.assertTrue(chs_pub_strict)
+        self.assertTrue(all(c.kind == "public" for c in chs_pub_strict))
+        updater.apply_download_config({"download_mode": "public", "fallback_on_failure": True})
+        chs_pub_fb = updater.build_download_channels(sample)
+        self.assertEqual(chs_pub_fb[-1].kind, "direct")
+
+        # 3. Custom EdgeOne V7 is included for supported artifact URLs, NEVER in metadata get_proxies().
+        updater._V7_SECRET_MEM = "a" * 64
+        saved = updater.save_download_config({
+            "download_mode": "custom",
+            "download_concurrency": 8,
+            "fallback_on_failure": False,
+            "custom_type": "edgeone_v7",
+            "custom_endpoint": "https://GH.Example.com:443/",
+        })
+        self.assertEqual(saved["custom_endpoint"], "https://gh.example.com")
+        raw_settings_text = Path(updater.USER_SETTINGS_FILE).read_text(encoding="utf-8")
+        self.assertNotIn("a" * 64, raw_settings_text)
+        updater.apply_download_config(saved)
+        self.assertEqual(updater.get_proxies(), list(updater.PROXIES))
+        chs_v7 = updater.build_download_channels(sample)
+        self.assertEqual([c.kind for c in chs_v7], ["custom_v7"])
+        # API URL is unsupported by V7, so custom strict mode returns [] instead of sending API to V7.
+        self.assertEqual(updater.build_download_channels(updater.RELEASES_API), [])
+
+        # 4. Auto mode puts configured custom accelerator first, followed by public & direct.
+        updater.apply_download_config(dict(saved, download_mode="auto", fallback_on_failure=True))
+        chs_auto = updater.build_download_channels(sample)
+        self.assertEqual(chs_auto[0].kind, "custom_v7")
+        self.assertIn("direct", [c.kind for c in chs_auto])
+        self.assertIn("public", [c.kind for c in chs_auto])
+
+        # 5. CLI validation & precedence (CLI > ENV > settings.json).
+        self.assertEqual(self.run_main(["--direct", "--source-mode", "public", "--check"]), 1)
+        self.assertEqual(self.run_main(["--source-mode", "direct", "--custom-endpoint", "https://mirror.example/", "--check"]), 1)
+        self.assertEqual(self.run_main(["--custom-type", "edgeone_v7", "--custom-endpoint", "https://demo.edgeone.dev", "--check"]), 1)
+        with mock.patch.dict(os.environ, {"WHIMBOX_SOURCE_MODE": "public", "WHIMBOX_CONCURRENCY": "2"}, clear=False):
+            args = updater._parser().parse_args(["--source-mode", "direct", "--concurrency", "8"])
+            updater._configure_download_from_args(args)
+        self.assertEqual(updater.effective_source_mode(), "direct")
+        self.assertEqual(updater._DOWNLOAD_CONCURRENCY, 8)
+        self.assertFalse(updater._should_open_gui(updater._parser().parse_args(["--source-mode", "direct"])))
+        self.assertFalse(updater._should_open_gui(updater._parser().parse_args(["--concurrency", "4"])))
+        self.assertFalse(updater._should_open_gui(updater._parser().parse_args(["--verify-download"])))
+        self.assertFalse(updater._should_open_gui(updater._parser().parse_args(["--test-channels"])))
+
+    def test_v7_protocol_signing_validation_and_log_sanitization(self):
+        # 1. Origin normalization & preview domain rejection.
+        self.assertEqual(updater.normalize_v7_origin("https://GH.Example.COM:443/"), "https://gh.example.com")
+        for bad in ("http://gh.example.com", "https://abc.edgeone.dev", "https://gh.example.com/d", "https://u:p@gh.example.com"):
+            with self.assertRaises(ValueError):
+                updater.normalize_v7_origin(bad)
+
+        # 2. Artifact allowlist matches wb7 rules (release, commit archive, Chinese raw; rejects API/atom/traversal).
+        whl_url = updater.VERIFY_SAMPLE_WHL_URL
+        raw_cn = "https://raw.githubusercontent.com/nikkigallery/WhimboxScripts/d4703c7eb334ac2f8fa6a5468e829a6540ef9daf/%E6%98%9F%E8%8D%A7%E8%8D%89_%E7%A5%88%E6%84%BF%E6%A0%91%E6%9E%97_27_%E9%9A%8F%E7%BC%98.json"
+        commit_zip = "https://github.com/nikkigallery/WhimboxScripts/archive/d4703c7eb334ac2f8fa6a5468e829a6540ef9daf.zip"
+        self.assertEqual(updater.parse_v7_artifact(whl_url)["kind"], "release")
+        self.assertEqual(updater.parse_v7_artifact(raw_cn)["kind"], "raw")
+        self.assertEqual(updater.parse_v7_artifact(raw_cn)["filename"], "星荧草_祈愿树林_27_随缘.json")
+        self.assertEqual(updater.parse_v7_artifact(commit_zip)["kind"], "archive")
+        for disallowed in (
+            updater.RELEASES_API,
+            updater.RELEASES_ATOM_URL,
+            updater.SCRIPTS_GIT_REFS_URL,
+            "https://github.com/evil/repo/releases/download/1.0/a.whl",
+            "https://raw.githubusercontent.com/nikkigallery/WhimboxScripts/main/../secret.json",
+            whl_url + "?foo=bar",
+        ):
+            self.assertIsNone(updater.parse_v7_artifact(disallowed), f"Must reject {disallowed}")
+
+        # 3. Deterministic HMAC-SHA256 vector check (UTF-8 bytes of hex string, LF-joined, no trailing LF).
+        secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        signed = updater.sign_v7_url("https://gh.example.com", raw_cn, secret, ttl_seconds=1800, now_ts=1797990000)
+        parsed = urllib.parse.urlsplit(signed)
+        qs = urllib.parse.parse_qs(parsed.query)
+        expected_exp = str(1797990000 + 1800)
+        expected_msg = f"wb7\nhttps://gh.example.com\n{expected_exp}\n{raw_cn}".encode("utf-8")
+        expected_sig = hmac.new(secret.encode("utf-8"), expected_msg, hashlib.sha256).hexdigest().lower()
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.netloc, "gh.example.com")
+        self.assertEqual(urllib.parse.unquote(parsed.path[3:]), "星荧草_祈愿树林_27_随缘.json")
+        self.assertEqual(qs["url"][0], raw_cn)
+        self.assertEqual(qs["exp"][0], expected_exp)
+        self.assertEqual(qs["sig"][0], expected_sig)
+
+        # 4. Log & progress sanitization strips sig/exp/url and active secret.
+        updater._V7_SECRET_MEM = secret
+        scrubbed = updater._sanitize_text_for_log(f"GET {signed} X-Whimbox-Key: {secret}")
+        self.assertNotIn(expected_sig, scrubbed)
+        self.assertNotIn(secret, scrubbed)
+        self.assertIn("<redacted>", scrubbed)
+
+    def test_windows_credential_manager_roundtrip(self):
+        if os.name != "nt":
+            self.skipTest("Windows Credential Manager only exists on Windows")
+        target = "WhimboxUpdater:UnitTest:" + uuid.uuid4().hex
+        secret = "abcdef0123456789" * 4
+        try:
+            self.assertTrue(updater.save_v7_secret(secret, target=target))
+            self.assertEqual(updater.load_v7_secret(target=target), secret)
+            exists, src = updater.has_stored_v7_secret(target=target)
+            self.assertTrue(exists)
+            self.assertIn("凭据管理器", src)
+            self.assertTrue(updater.delete_v7_secret(target=target))
+            self.assertEqual(updater.load_v7_secret(target=target), "")
+        finally:
+            updater.delete_v7_secret(target=target)
+
+    def test_multipart_range_download_206_4_and_8_parts_with_real_http_server(self):
+        wheel_src = self.root / "large.whl"
+        wheel_bytes = self._build_large_wheel(wheel_src, version="3.3.6", payload_size=262144)
+        wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        official_url = updater.VERIFY_SAMPLE_WHL_URL
+
+        with self._start_range_server(wheel_bytes, mode="normal") as (base_url, srv_state):
+            for parts in (4, 8):
+                with self.subTest(parts=parts):
+                    srv_state["requests"].clear()
+                    dest = self.data / "downloads" / f"whimbox-3.3.6-p{parts}.whl"
+                    stats = {}
+                    ch = updater.DownloadChannel("test_local", "custom_prefix", "本地测试源", prefix=base_url + "/")
+                    updater.MULTIPART_MIN_BYTES = 64 * 1024
+                    updater._DOWNLOAD_CONCURRENCY = parts
+                    with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                        ver = updater.download_asset(
+                            official_url, str(dest), len(wheel_bytes), wheel_sha, is_whl=True, stats_out=stats,
+                        )
+                    self.assertEqual(ver, "3.3.6")
+                    self.assertEqual(dest.read_bytes(), wheel_bytes)
+                    self.assertEqual(stats["parts"], parts)
+                    ranges = [r["range"] for r in srv_state["requests"]]
+                    self.assertIn("bytes=0-0", ranges)
+                    self.assertEqual(len([r for r in ranges if r and r != "bytes=0-0"]), parts)
+                    self.assertFalse((dest.parent / f".{wheel_sha[:16]}.mpart").exists())
+                    self.assertFalse((dest.parent / f".{wheel_sha[:16]}.mpart.json").exists())
+
+    def test_multipart_fallback_on_200_ignore_range_416_429_and_bad_content_range(self):
+        wheel_src = self.root / "fallback.whl"
+        wheel_bytes = self._build_large_wheel(wheel_src, version="3.3.6", payload_size=131072)
+        wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        official_url = updater.VERIFY_SAMPLE_WHL_URL
+        updater.MULTIPART_MIN_BYTES = 32 * 1024
+        updater._DOWNLOAD_CONCURRENCY = 4
+
+        # 1. Server ignores Range (returns 200 on probe) -> cleanly falls back to 1-stream download.
+        with self._start_range_server(wheel_bytes, mode="ignore_range") as (base_url, _):
+            dest = self.data / "downloads" / "ignore-range.whl"
+            stats = {}
+            ch = updater.DownloadChannel("test_200", "custom_prefix", "单连接源", prefix=base_url + "/")
+            with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                ver = updater.download_asset(official_url, str(dest), len(wheel_bytes), wheel_sha, is_whl=True, stats_out=stats)
+            self.assertEqual(ver, "3.3.6")
+            self.assertEqual(stats["parts"], 1)
+            self.assertEqual(dest.read_bytes(), wheel_bytes)
+
+        # 2. Probe returns 206, but segment request returns 200 -> discards .mpart and falls back cleanly without corruption.
+        with self._start_range_server(wheel_bytes, mode="mid_200") as (base_url, _):
+            dest = self.data / "downloads" / "mid-200.whl"
+            stats = {}
+            ch = updater.DownloadChannel("test_mid200", "custom_prefix", "不稳定分段源", prefix=base_url + "/")
+            with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                ver = updater.download_asset(official_url, str(dest), len(wheel_bytes), wheel_sha, is_whl=True, stats_out=stats)
+            self.assertEqual(ver, "3.3.6")
+            self.assertEqual(stats["parts"], 1)
+            self.assertEqual(dest.read_bytes(), wheel_bytes)
+            self.assertFalse((dest.parent / f".{wheel_sha[:16]}.mpart").exists())
+
+        # 3. Single 429 with Retry-After recovers automatically inside multi-part worker.
+        with self._start_range_server(wheel_bytes, mode="normal", fail_once_429=True) as (base_url, srv_state):
+            dest = self.data / "downloads" / "retry-429.whl"
+            stats = {}
+            ch = updater.DownloadChannel("test_429", "custom_prefix", "限流重试源", prefix=base_url + "/")
+            with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                ver = updater.download_asset(official_url, str(dest), len(wheel_bytes), wheel_sha, is_whl=True, stats_out=stats)
+            self.assertEqual(ver, "3.3.6")
+            self.assertTrue(srv_state["429_fired"])
+            self.assertEqual(stats["parts"], 4)
+            self.assertEqual(dest.read_bytes(), wheel_bytes)
+
+        # 4. Mismatched Content-Range or corrupted payload is rejected and NEVER written to dest.
+        for bad_mode, kwargs in (("normal", {"corrupt_range_hdr": True}), ("corrupt_body", {}), ("always_416", {})):
+            with self.subTest(bad_mode=bad_mode, kwargs=kwargs):
+                with self._start_range_server(wheel_bytes, mode=bad_mode, **kwargs) as (base_url, _):
+                    dest = self.data / "downloads" / f"reject-{bad_mode}.whl"
+                    ch = updater.DownloadChannel("test_bad", "custom_prefix", "异常源", prefix=base_url + "/")
+                    with mock.patch.object(updater, "build_download_channels", return_value=[ch]), \
+                            mock.patch.object(updater.time, "sleep"):
+                        with self.assertRaises(RuntimeError):
+                            updater.download_asset(official_url, str(dest), len(wheel_bytes), wheel_sha, is_whl=True)
+                    self.assertFalse(dest.exists())
+                    self.assertFalse((dest.parent / f".{wheel_sha[:16]}.mpart").exists())
+
+    def test_multipart_resumable_cross_channel_switch_and_mpart_pruning(self):
+        wheel_src = self.root / "resume-mpart.whl"
+        wheel_bytes = self._build_large_wheel(wheel_src, version="3.3.6", payload_size=131072)
+        wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        official_url = updater.VERIFY_SAMPLE_WHL_URL
+        dest = self.data / "downloads" / "resume-mpart.whl"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        updater.MULTIPART_MIN_BYTES = 32 * 1024
+        updater._DOWNLOAD_CONCURRENCY = 4
+
+        # Pre-seed a half-finished .mpart (segments 0 and 1 completed, segments 2 and 3 remaining).
+        total_size = len(wheel_bytes)
+        mpart_path = dest.parent / f".{wheel_sha[:16]}.mpart"
+        state_path = dest.parent / f".{wheel_sha[:16]}.mpart.json"
+        segs = updater._split_byte_ranges(total_size, 4)
+        buf = bytearray(total_size)
+        for seg in segs[:2]:
+            buf[seg["start"]:seg["end"] + 1] = wheel_bytes[seg["start"]:seg["end"] + 1]
+            seg["done"] = seg["end"] - seg["start"] + 1
+        mpart_path.write_bytes(bytes(buf))
+        updater.atomic_write_json(str(state_path), {"sha256": wheel_sha, "total_size": total_size, "segments": segs})
+
+        with self._start_range_server(wheel_bytes, mode="normal") as (base_url, srv_state):
+            ch = updater.DownloadChannel("ch_b", "custom_prefix", "接续通道B", prefix=base_url + "/")
+            stats = {}
+            with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                ver = updater.download_asset(official_url, str(dest), total_size, wheel_sha, is_whl=True, stats_out=stats)
+        self.assertEqual(ver, "3.3.6")
+        self.assertTrue(stats["resumed"])
+        self.assertEqual(dest.read_bytes(), wheel_bytes)
+        seg_ranges = [r["range"] for r in srv_state["requests"] if r["range"] and r["range"] != "bytes=0-0"]
+        # Only segments 2 and 3 should have been fetched; segments 0 and 1 were reused from .mpart!
+        self.assertEqual(len(seg_ranges), 2)
+        self.assertEqual(set(seg_ranges), {f"bytes={segs[2]['start']}-{segs[2]['end']}", f"bytes={segs[3]['start']}-{segs[3]['end']}"})
+
+        # Verify _prune_downloads cleans stale .mpart and .mpart.json files.
+        stale_mpart = dest.parent / ".1122334455667788.mpart"
+        stale_meta = dest.parent / ".1122334455667788.mpart.json"
+        stale_mpart.write_bytes(b"old")
+        stale_meta.write_text("{}", encoding="utf-8")
+        old_ts = (datetime.now() - timedelta(days=updater.PART_KEEP_DAYS + 2)).timestamp()
+        os.utime(stale_mpart, (old_ts, old_ts))
+        os.utime(stale_meta, (old_ts, old_ts))
+        updater._prune_downloads()
+        self.assertFalse(stale_mpart.exists())
+        self.assertFalse(stale_meta.exists())
+
+    def test_smart_channel_selection_ranks_206_fastest_and_skips_dead(self):
+        payload = b"X" * 4096
+        with self._start_range_server(payload, mode="dead") as (dead_url, _), \
+                self._start_range_server(payload, mode="ignore_range") as (s200_url, _), \
+                self._start_range_server(payload, mode="normal", delay_sec=0.18) as (slow_url, _), \
+                self._start_range_server(payload, mode="normal", delay_sec=0.0) as (fast_url, _):
+            channels = [
+                updater.DownloadChannel("dead", "public", "失效源", prefix=dead_url + "/"),
+                updater.DownloadChannel("only200", "public", "单连接源", prefix=s200_url + "/"),
+                updater.DownloadChannel("slow206", "public", "慢速分段源", prefix=slow_url + "/"),
+                updater.DownloadChannel("fast206", "direct", "快速分段源", prefix=fast_url + "/"),
+            ]
+            ranked, probes = updater.select_smart_channels(channels, updater.VERIFY_SAMPLE_WHL_URL, expected_size=len(payload), timeout=5)
+            self.assertEqual([c.channel_id for c in ranked], ["fast206", "slow206", "only200", "dead"])
+            self.assertTrue(probes["fast206"]["supports_range"])
+            self.assertFalse(probes["only200"]["supports_range"])
+            self.assertFalse(probes["dead"]["ok"])
+
+            # Connectivity test returns clean sanitized diagnostics.
+            with mock.patch.object(updater, "build_download_channels", return_value=channels):
+                diag = updater.test_download_connectivity(updater.VERIFY_SAMPLE_WHL_URL, expected_size=len(payload), timeout=5)
+            self.assertEqual(len(diag), 4)
+            self.assertTrue(any(d["channel_id"] == "fast206" and d["ok"] and d["supports_range"] for d in diag))
+            self.assertTrue(any(d["channel_id"] == "dead" and not d["ok"] for d in diag))
+
+    def test_scripts_archive_locks_commit_sha_and_supports_v7_channel(self):
+        commit_sha = "d4703c7eb334ac2f8fa6a5468e829a6540ef9daf"
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr(f"WhimboxScripts-{commit_sha}/家园日常.json", '{"info":{"name":"家园日常"}}')
+        zip_bytes = zip_buf.getvalue()
+
+        seen_urls = []
+
+        def fake_urlopen(req, timeout=20):
+            seen_urls.append(req.full_url)
+            return _MockHTTPResponse(zip_bytes)
+
+        updater._V7_SECRET_MEM = "f" * 64
+        updater.apply_download_config({
+            "download_mode": "custom",
+            "fallback_on_failure": False,
+            "custom_type": "edgeone_v7",
+            "custom_endpoint": "https://gh.example.com",
+        })
+        with mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake_urlopen):
+            scripts = updater.download_scripts_archive(commit_sha=commit_sha)
+        self.assertIn("家园日常.json", scripts)
+        self.assertEqual(len(seen_urls), 1)
+        parsed = urllib.parse.urlsplit(seen_urls[0])
+        qs = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(parsed.netloc, "gh.example.com")
+        self.assertEqual(qs["url"][0], f"https://github.com/nikkigallery/WhimboxScripts/archive/{commit_sha}.zip")
+
+    def test_gui_worker_flags_never_expose_v7_secret(self):
+        if os.name != "nt" and not os.environ.get("DISPLAY"):
+            self.skipTest("Requires GUI display")
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+        secret = "9" * 64
+        updater._V7_SECRET_MEM = secret
+        updater.apply_download_config({
+            "download_mode": "custom",
+            "download_concurrency": 8,
+            "fallback_on_failure": False,
+            "custom_type": "edgeone_v7",
+            "custom_endpoint": "https://gh.example.com",
+        })
+        AppClass = updater._build_gui_classes(tk, ttk, filedialog, messagebox)
+        app = AppClass(initial_args=updater._parser().parse_args(["--smoke-test-gui"]), smoke_test=True)
+        try:
+            flags = app._build_worker_cli_flags(["--no-scripts"])
+            joined = " ".join(flags)
+            self.assertNotIn(secret, joined)
+            self.assertIn("--source-mode", flags)
+            self.assertIn("custom", flags)
+            self.assertIn("--concurrency", flags)
+            self.assertIn("8", flags)
+            self.assertIn("--no-fallback", flags)
+            self.assertIn("--custom-type", flags)
+            self.assertIn("edgeone_v7", flags)
+        finally:
+            app._closing = True
+            app.root.destroy()
+
+    def test_dynamic_chunk_splitting_and_slow_channel_failover_preserves_progress(self):
+        # 1. Dynamic chunk splitting creates more chunks than workers for large files (>= MULTIPART_DYNAMIC_MIN_BYTES).
+        chunks = updater._split_byte_ranges(40 * 1024 * 1024, 4)
+        self.assertEqual(len(chunks), 10)
+        self.assertEqual(chunks[0]["start"], 0)
+        self.assertEqual(chunks[-1]["end"], 40 * 1024 * 1024 - 1)
+
+        # 2. Slow channel failover preserves partial .mpart progress and completes cleanly via backup channel.
+        wheel_src = self.root / "slow-failover.whl"
+        wheel_bytes = self._build_large_wheel(wheel_src, version="3.3.6", payload_size=700 * 1024)
+        wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        dest = self.data / "downloads" / "slow-failover.whl"
+
+        with self._start_range_server(wheel_bytes, mode="normal", delay_sec=0.08) as (slow_url, _), \
+                self._start_range_server(wheel_bytes, mode="normal", delay_sec=0.0) as (fast_url, fast_state):
+            ch_slow = updater.DownloadChannel("slow_ch", "public", "慢速通道", prefix=slow_url + "/")
+            ch_fast = updater.DownloadChannel("fast_ch", "direct", "快速备用通道", prefix=fast_url + "/")
+            stats = {}
+            with mock.patch.object(updater, "MULTIPART_MIN_BYTES", 64 * 1024), \
+                    mock.patch.object(updater, "MULTIPART_DYNAMIC_MIN_BYTES", 128 * 1024), \
+                    mock.patch.object(updater, "MULTIPART_CHUNK_TARGET_BYTES", 64 * 1024), \
+                    mock.patch.object(updater, "SLOW_FAILOVER_WINDOW_SEC", 0.05), \
+                    mock.patch.object(updater, "SLOW_FAILOVER_MIN_BPS", 100 * 1024 * 1024), \
+                    mock.patch.object(updater, "CHUNK", 32 * 1024), \
+                    mock.patch.object(updater, "_DOWNLOAD_CONCURRENCY", 4), \
+                    mock.patch.object(updater, "_SOURCE_MODE", "custom"), \
+                    mock.patch.object(updater, "build_download_channels", return_value=[ch_slow, ch_fast]):
+                ver = updater.download_asset(
+                    updater.VERIFY_SAMPLE_WHL_URL, str(dest), len(wheel_bytes), wheel_sha, is_whl=True, stats_out=stats,
+                )
+            self.assertEqual(ver, "3.3.6")
+            self.assertEqual(dest.read_bytes(), wheel_bytes)
+            self.assertEqual(stats["channel"], "快速备用通道")
+            self.assertTrue(stats["resumed"])
+            self.assertTrue(len(fast_state["requests"]) > 0)
+
+    def test_gui_custom_source_inline_no_popup_and_v7_hidden_by_default(self):
+        if os.name != "nt" and not os.environ.get("DISPLAY"):
+            self.skipTest("Requires GUI display")
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+        updater.reset_download_runtime_state()
+        AppClass = updater._build_gui_classes(tk, ttk, filedialog, messagebox)
+        app = AppClass(initial_args=updater._parser().parse_args(["--smoke-test-gui"]), smoke_test=True)
+        try:
+            app.root.update_idletasks()
+            # 1. Default auto mode hides inline custom_row and opens no popup.
+            self.assertFalse(app.custom_row.winfo_ismapped())
+            toplevels_before = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
+            self.assertEqual(len(toplevels_before), 0)
+
+            # 2. Switching to custom mode expands inline input WITHOUT spawning any popup window.
+            app.source_mode_var.set(updater.SOURCE_MODE_LABELS[updater.SOURCE_MODE_CUSTOM])
+            app._on_quick_download_change()
+            app.root.update_idletasks()
+            toplevels_after = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
+            self.assertEqual(len(toplevels_after), 0)
+            self.assertEqual(app.custom_row.winfo_manager(), "pack")
+
+            # 3. Inline URL saves cleanly without requiring any V7 key.
+            app.custom_inline_var.set("https://mirror.example")
+            self.assertTrue(app._apply_inline_custom_endpoint(show_feedback=False))
+            self.assertEqual(app.download_cfg["custom_endpoint"], "https://mirror.example/")
+
+            # 4. Opening advanced dialog keeps V7 key section hidden by default and fits all controls.
+            app.open_download_settings_dialog()
+            dlgs = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
+            self.assertEqual(len(dlgs), 1)
+            dlg_win = dlgs[0]
+            dlg_win.update_idletasks()
+            # Dialog height must be >= requested content height (nothing clipped at bottom).
+            self.assertGreaterEqual(dlg_win.winfo_height(), dlg_win.winfo_reqheight() - 2)
+            dlg_win.destroy()
+        finally:
+            app._closing = True
+            app.root.destroy()
+
+    @contextlib.contextmanager
+    def _start_http_forward_proxy(self):
+        """Real local HTTP forward proxy server for end-to-end manual HTTP proxy testing."""
+        proxy_state = {"requests": []}
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                proxy_state["requests"].append({"url": self.path, "range": self.headers.get("Range")})
+                parsed = urllib.parse.urlsplit(self.path)
+                conn = updater.http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=10)
+                try:
+                    fwd_headers = {}
+                    for key in ("Range", "User-Agent", "Accept-Encoding", "If-Range"):
+                        if self.headers.get(key):
+                            fwd_headers[key] = self.headers.get(key)
+                    path_q = parsed.path or "/"
+                    if parsed.query:
+                        path_q += "?" + parsed.query
+                    conn.request("GET", path_q, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    self.send_response(resp.status)
+                    for k, v in resp.getheaders():
+                        if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                finally:
+                    conn.close()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield port, proxy_state
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    @contextlib.contextmanager
+    def _start_socks5_proxy(self, require_auth=None):
+        """Real local RFC 1928/1929 SOCKS5 TCP relay server (pure stdlib)."""
+        state = {"connects": [], "auths": []}
+        stop_ev = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(32)
+        srv.settimeout(0.2)
+        port = srv.getsockname()[1]
+
+        def _relay(src, dst):
+            try:
+                while True:
+                    chunk = src.recv(16384)
+                    if not chunk:
+                        break
+                    dst.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        def _handle(client):
+            remote = None
+            try:
+                client.settimeout(10)
+                ver, nmethods = updater._recv_exact(client, 2)
+                methods = updater._recv_exact(client, nmethods)
+                if ver != 5:
+                    return
+                if require_auth is not None:
+                    if 0x02 not in methods:
+                        client.sendall(b"\x05\xff")
+                        return
+                    client.sendall(b"\x05\x02")
+                    aver, ulen = updater._recv_exact(client, 2)
+                    user = updater._recv_exact(client, ulen).decode("utf-8")
+                    plen = updater._recv_exact(client, 1)[0]
+                    pwd = updater._recv_exact(client, plen).decode("utf-8")
+                    state["auths"].append((user, pwd))
+                    if aver != 1 or (user, pwd) != require_auth:
+                        client.sendall(b"\x01\x01")
+                        return
+                    client.sendall(b"\x01\x00")
+                else:
+                    client.sendall(b"\x05\x00")
+
+                rver, cmd, _rsv, atyp = updater._recv_exact(client, 4)
+                if rver != 5 or cmd != 1:
+                    client.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                    return
+                if atyp == 1:
+                    host = socket.inet_ntop(socket.AF_INET, updater._recv_exact(client, 4))
+                elif atyp == 4:
+                    host = socket.inet_ntop(socket.AF_INET6, updater._recv_exact(client, 16))
+                elif atyp == 3:
+                    dlen = updater._recv_exact(client, 1)[0]
+                    host = updater._recv_exact(client, dlen).decode("ascii")
+                else:
+                    client.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                    return
+                tport = struct.unpack("!H", updater._recv_exact(client, 2))[0]
+                state["connects"].append((host, tport))
+                remote = socket.create_connection((host, tport), timeout=10)
+                client.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                t1 = threading.Thread(target=_relay, args=(client, remote), daemon=True)
+                t2 = threading.Thread(target=_relay, args=(remote, client), daemon=True)
+                t1.start()
+                t2.start()
+                t1.join(timeout=15)
+                t2.join(timeout=15)
+            except OSError:
+                pass
+            finally:
+                for s in (client, remote):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+
+        def _accept_loop():
+            while not stop_ev.is_set():
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+        loop_thread = threading.Thread(target=_accept_loop, daemon=True)
+        loop_thread.start()
+        try:
+            yield port, state
+        finally:
+            stop_ev.set()
+            srv.close()
+            loop_thread.join(timeout=3)
+
+    def test_custom_accelerator_url_templates_and_prefix_exclusion(self):
+        raw = "https://github.com/nikkigallery/Whimbox/releases/download/3.3.6/whimbox-3.3.6-py3-none-any.whl"
+        self.assertEqual(updater._normalize_proxy_url("https://mirror.example"), "https://mirror.example/")
+        tpl_url = updater._normalize_proxy_url("https://cf.example.com/proxy?url={url}")
+        tpl_enc = updater._normalize_proxy_url("https://cf.example.com/dl?t={url_encoded}")
+        tpl_path = updater._normalize_proxy_url("https://cdn.example.com/gh/{path}")
+        self.assertEqual(tpl_url, "https://cf.example.com/proxy?url={url}")
+
+        ch_url = updater.DownloadChannel("t1", "custom_prefix", "CF模板", prefix=tpl_url)
+        ch_enc = updater.DownloadChannel("t2", "custom_prefix", "编码模板", prefix=tpl_enc)
+        ch_path = updater.DownloadChannel("t3", "custom_prefix", "路径模板", prefix=tpl_path)
+        self.assertEqual(ch_url.build_request_url(raw), "https://cf.example.com/proxy?url=" + raw)
+        self.assertEqual(
+            ch_enc.build_request_url(raw),
+            "https://cf.example.com/dl?t=" + urllib.parse.quote(raw, safe=""),
+        )
+        self.assertEqual(
+            ch_path.build_request_url(raw),
+            "https://cdn.example.com/gh/nikkigallery/Whimbox/releases/download/3.3.6/whimbox-3.3.6-py3-none-any.whl",
+        )
+
+        # Reject invalid template schemes / fragments / credentials.
+        for bad in (
+            "http://cf.example.com/?url={url}",
+            "https://user:pass@cf.example.com/?url={url}",
+            "https://cf.example.com/?url={url}#frag",
+        ):
+            with self.assertRaises(ValueError):
+                updater._normalize_proxy_url(bad)
+
+        # Templates appear in download channels, but are excluded from prefix-concatenated metadata get_proxies().
+        updater.apply_download_config({
+            "download_mode": "custom",
+            "fallback_on_failure": False,
+            "custom_type": "prefix",
+            "custom_endpoint": tpl_url + ",https://plain.example/",
+        })
+        channels = updater.build_download_channels(raw)
+        self.assertEqual(len(channels), 2)
+        self.assertEqual(channels[0].prefix, tpl_url)
+        self.assertEqual(channels[1].prefix, "https://plain.example/")
+        proxies = updater.get_proxies()
+        self.assertNotIn(tpl_url, proxies)
+        self.assertIn("https://plain.example/", proxies)
+
+    def test_net_proxy_normalization_sanitization_and_credential_persistence(self):
+        self.assertEqual(updater.normalize_net_proxy_url("127.0.0.1:10809"), "http://127.0.0.1:10809")
+        self.assertEqual(updater.normalize_net_proxy_url("http://127.0.0.1:10809/"), "http://127.0.0.1:10809")
+        self.assertEqual(updater.normalize_net_proxy_url("socks5://127.0.0.1:10808"), "socks5://127.0.0.1:10808")
+        self.assertEqual(updater.normalize_net_proxy_url("[::1]:10809"), "http://[::1]:10809")
+        norm_auth = updater.normalize_net_proxy_url("socks5h://alice:s3cr3t@127.0.0.1:10808")
+        self.assertEqual(norm_auth, "socks5h://alice:s3cr3t@127.0.0.1:10808")
+        self.assertEqual(updater.format_net_proxy_display(norm_auth), "socks5h://127.0.0.1:10808")
+        self.assertNotIn("s3cr3t", updater._sanitize_text_for_log("proxy=" + norm_auth))
+
+        for bad in ("ftp://127.0.0.1:1080", "127.0.0.1", "http://127.0.0.1:99999", "http://127.0.0.1:1080/path"):
+            with self.assertRaises(ValueError):
+                updater.normalize_net_proxy_url(bad)
+
+        # Persist credentialed proxy safely using an isolated test credential target.
+        test_target = "WhimboxUpdater:UnitTestProxy:" + uuid.uuid4().hex
+        updater.NET_PROXY_CREDENTIAL_TARGET = test_target
+        try:
+            saved = updater.save_download_config({
+                "download_mode": "auto",
+                "download_concurrency": 4,
+                "net_proxy_mode": "manual",
+                "net_proxy_url": norm_auth,
+            }, replace_proxy_auth=True)
+            self.assertEqual(saved["net_proxy_url"], "socks5h://127.0.0.1:10808")
+            raw_settings = Path(updater.USER_SETTINGS_FILE).read_text(encoding="utf-8")
+            self.assertNotIn("s3cr3t", raw_settings)
+            self.assertNotIn("alice", raw_settings)
+            self.assertIn("socks5h://127.0.0.1:10808", raw_settings)
+
+            updater.apply_download_config(updater.load_download_config())
+            self.assertEqual(updater.active_net_proxy_url(), norm_auth)
+
+            # Updating an unrelated preference (concurrency) must NOT wipe stored proxy credentials.
+            updater.save_download_config({
+                "download_mode": "auto",
+                "download_concurrency": 8,
+                "net_proxy_mode": "manual",
+                "net_proxy_url": "socks5h://127.0.0.1:10808",
+            }, replace_proxy_auth=False)
+            self.assertEqual(updater.active_net_proxy_url(), norm_auth)
+
+            # Switching to a different proxy host clears the old credential cleanly.
+            updater.save_download_config({
+                "download_mode": "auto",
+                "download_concurrency": 8,
+                "net_proxy_mode": "manual",
+                "net_proxy_url": "http://127.0.0.1:10809",
+            }, replace_proxy_auth=False)
+            updater.apply_download_config(updater.load_download_config())
+            self.assertEqual(updater.active_net_proxy_url(), "http://127.0.0.1:10809")
+        finally:
+            if os.name == "nt":
+                updater.delete_v7_secret(test_target)
+
+    def test_real_local_http_proxy_and_bypass_modes(self):
+        wheel_src = self.root / "proxy-http.whl"
+        wheel_bytes = self._build_large_wheel(wheel_src, version="3.3.6", payload_size=131072)
+        wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        official_url = updater.VERIFY_SAMPLE_WHL_URL
+        updater.MULTIPART_MIN_BYTES = 32 * 1024
+        updater._DOWNLOAD_CONCURRENCY = 4
+
+        with self._start_range_server(wheel_bytes, mode="normal") as (origin_url, _), \
+                self._start_http_forward_proxy() as (proxy_port, proxy_state):
+            # 1. Manual HTTP proxy routes 1-byte probe + 4 concurrent Range segments through proxy.
+            dest = self.data / "downloads" / "via-http-proxy.whl"
+            stats = {}
+            ch = updater.DownloadChannel("origin", "direct", "直连测试", prefix=origin_url + "/")
+            updater.apply_download_config({
+                "download_mode": "direct",
+                "download_concurrency": 4,
+                "net_proxy_mode": "manual",
+                "net_proxy_url": f"http://127.0.0.1:{proxy_port}",
+            })
+            with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                ver = updater.download_asset(official_url, str(dest), len(wheel_bytes), wheel_sha, is_whl=True, stats_out=stats)
+            self.assertEqual(ver, "3.3.6")
+            self.assertEqual(dest.read_bytes(), wheel_bytes)
+            self.assertEqual(stats["parts"], 4)
+            self.assertGreaterEqual(len(proxy_state["requests"]), 5)
+
+            # 2. net_proxy_mode='none' bypasses poisoned HTTP_PROXY/HTTPS_PROXY and strips them from env_for_pip().
+            dest_none = self.data / "downloads" / "no-proxy.whl"
+            updater.apply_download_config({
+                "download_mode": "direct",
+                "download_concurrency": 4,
+                "net_proxy_mode": "none",
+                "net_proxy_url": "",
+            })
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"}):
+                pip_env = updater.env_for_pip()
+                self.assertNotIn("HTTP_PROXY", pip_env)
+                self.assertNotIn("HTTPS_PROXY", pip_env)
+                self.assertNotIn("ALL_PROXY", pip_env)
+                self.assertEqual(pip_env.get("NO_PROXY"), "*")
+                with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                    ver2 = updater.download_asset(official_url, str(dest_none), len(wheel_bytes), wheel_sha, is_whl=True)
+            self.assertEqual(ver2, "3.3.6")
+            self.assertEqual(dest_none.read_bytes(), wheel_bytes)
+
+            # 3. System proxy smart linkage: domestic public mirrors auto-bypass system proxy while direct uses it.
+            updater.apply_download_config({"download_mode": "auto", "net_proxy_mode": "system", "net_proxy_url": ""})
+            self.assertTrue(updater._should_bypass_proxy_for_channel(updater.DownloadChannel("p", "public", "P", prefix="https://gh-proxy.org/")))
+            self.assertFalse(updater._should_bypass_proxy_for_channel(updater.DownloadChannel("d", "direct", "D", prefix="")))
+            self.assertFalse(updater._should_bypass_proxy_for_channel(updater.DownloadChannel("c", "custom_prefix", "C", prefix="https://cf.example/")))
+
+    def test_real_local_socks5_proxy_no_auth_and_userpass_auth(self):
+        wheel_src = self.root / "proxy-socks5.whl"
+        wheel_bytes = self._build_large_wheel(wheel_src, version="3.3.6", payload_size=131072)
+        wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        official_url = updater.VERIFY_SAMPLE_WHL_URL
+        updater.MULTIPART_MIN_BYTES = 32 * 1024
+        updater._DOWNLOAD_CONCURRENCY = 4
+
+        with self._start_range_server(wheel_bytes, mode="normal") as (origin_url, _), \
+                self._start_socks5_proxy(require_auth=None) as (socks_port, socks_state), \
+                self._start_socks5_proxy(require_auth=("u_test", "p_secret")) as (auth_port, auth_state):
+            ch = updater.DownloadChannel("origin", "direct", "直连测试", prefix=origin_url + "/")
+
+            # 1. SOCKS5 without authentication (RFC 1928) + 4-part concurrent Range download.
+            dest1 = self.data / "downloads" / "via-socks5.whl"
+            stats1 = {}
+            updater.apply_download_config({
+                "download_mode": "direct",
+                "download_concurrency": 4,
+                "net_proxy_mode": "manual",
+                "net_proxy_url": f"socks5://127.0.0.1:{socks_port}",
+            })
+            with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                ver1 = updater.download_asset(official_url, str(dest1), len(wheel_bytes), wheel_sha, is_whl=True, stats_out=stats1)
+            self.assertEqual(ver1, "3.3.6")
+            self.assertEqual(dest1.read_bytes(), wheel_bytes)
+            self.assertEqual(stats1["parts"], 4)
+            self.assertGreaterEqual(len(socks_state["connects"]), 5)
+
+            # 2. SOCKS5H with RFC 1929 username/password authentication.
+            dest2 = self.data / "downloads" / "via-socks5-auth.whl"
+            updater.apply_download_config({
+                "download_mode": "direct",
+                "download_concurrency": 2,
+                "net_proxy_mode": "manual",
+                "net_proxy_url": f"socks5h://u_test:p_secret@127.0.0.1:{auth_port}",
+            })
+            with mock.patch.object(updater, "build_download_channels", return_value=[ch]):
+                ver2 = updater.download_asset(official_url, str(dest2), len(wheel_bytes), wheel_sha, is_whl=True)
+            self.assertEqual(ver2, "3.3.6")
+            self.assertEqual(dest2.read_bytes(), wheel_bytes)
+            self.assertTrue(len(auth_state["auths"]) >= 3)
+            self.assertTrue(all(a == ("u_test", "p_secret") for a in auth_state["auths"]))
+
+            # 3. Wrong SOCKS5 password is rejected cleanly.
+            updater.apply_download_config({
+                "download_mode": "direct",
+                "download_concurrency": 1,
+                "net_proxy_mode": "manual",
+                "net_proxy_url": f"socks5://u_test:wrong@127.0.0.1:{auth_port}",
+            })
+            req = updater.urllib.request.Request(origin_url + "/test")
+            with self.assertRaises(OSError):
+                updater._urlopen(req, timeout=5)
+
+    def test_net_proxy_cli_env_and_gui_inline_controls(self):
+        # 1. CLI > ENV > settings.json precedence for --net-proxy / WHIMBOX_NET_PROXY.
+        with mock.patch.dict(os.environ, {"WHIMBOX_NET_PROXY": "127.0.0.1:10809"}):
+            args_env = updater._parser().parse_args(["--cli"])
+            updater._configure_download_from_args(args_env)
+            self.assertEqual(updater._NET_PROXY_MODE, updater.NET_PROXY_MODE_MANUAL)
+            self.assertEqual(updater._NET_PROXY_URL, "http://127.0.0.1:10809")
+
+            args_cli = updater._parser().parse_args(["--cli", "--net-proxy", "none"])
+            updater._configure_download_from_args(args_cli)
+            self.assertEqual(updater._NET_PROXY_MODE, updater.NET_PROXY_MODE_NONE)
+            self.assertEqual(updater._NET_PROXY_URL, "")
+
+            args_socks = updater._parser().parse_args(["--net-proxy", "socks5://127.0.0.1:10808"])
+            self.assertFalse(updater._should_open_gui(args_socks))
+            updater._configure_download_from_args(args_socks)
+            self.assertEqual(updater._NET_PROXY_MODE, updater.NET_PROXY_MODE_MANUAL)
+            self.assertEqual(updater._NET_PROXY_URL, "socks5://127.0.0.1:10808")
+
+        if os.name != "nt" and not os.environ.get("DISPLAY"):
+            return
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+
+        test_target = "WhimboxUpdater:UnitTestGuiProxy:" + uuid.uuid4().hex
+        updater.NET_PROXY_CREDENTIAL_TARGET = test_target
+        updater.reset_download_runtime_state()
+        AppClass = updater._build_gui_classes(tk, ttk, filedialog, messagebox)
+        app = AppClass(initial_args=updater._parser().parse_args(["--smoke-test-gui"]), smoke_test=True)
+        try:
+            app.root.update_idletasks()
+            # System proxy mode hides inline manual proxy entry.
+            self.assertFalse(app.net_proxy_manual_wrap.winfo_ismapped())
+
+            # Switching to manual expands inline entry without any popup.
+            app.net_proxy_mode_var.set(updater.NET_PROXY_MODE_LABELS[updater.NET_PROXY_MODE_MANUAL])
+            app._on_net_proxy_mode_change()
+            app.root.update_idletasks()
+            self.assertEqual(app.net_proxy_manual_wrap.winfo_manager(), "pack")
+            self.assertEqual(len([w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]), 0)
+
+            # Credentialed proxy is sanitized in entry, settings.json, and worker CLI flags.
+            app.net_proxy_var.set("socks5://bob:topsecret@127.0.0.1:10808")
+            self.assertTrue(app._apply_inline_net_proxy(show_feedback=False))
+            self.assertEqual(app.download_cfg["net_proxy_url"], "socks5://127.0.0.1:10808")
+            self.assertEqual(app.net_proxy_var.get(), "socks5://127.0.0.1:10808")
+            flags = app._build_worker_cli_flags(["--check"])
+            joined = " ".join(flags)
+            self.assertIn("--net-proxy socks5://127.0.0.1:10808", joined)
+            self.assertNotIn("topsecret", joined)
+
+            # Main window fits all controls without vertical clipping.
+            app.root.update_idletasks()
+            self.assertGreaterEqual(app.root.winfo_height(), app.root.winfo_reqheight() - 4)
+        finally:
+            app._closing = True
+            app.root.destroy()
+            if os.name == "nt":
+                updater.delete_v7_secret(test_target)
 
 
 if __name__ == "__main__":
